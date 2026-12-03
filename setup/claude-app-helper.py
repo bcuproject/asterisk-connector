@@ -8,6 +8,8 @@ All safety rules live HERE (not in the connector), so they hold even if the conn
   * secrets in readable files are masked; a file containing secrets can't be rewritten by Claude
   * services: only the units listed in the conf; actions: status, logs, restart
   * every write keeps a backup; Python files must compile before they are saved
+  * shell: a full root shell, OFF unless an admin puts "shell = on" in the conf (the connector can't turn it on);
+    every command is written to the system log (tag claude-shell) before it runs, and secrets in its output are masked
 """
 import difflib, hashlib, json, os, re, shutil, subprocess, sys, tempfile, time
 
@@ -43,7 +45,8 @@ def conf():
         die(f"{CONF} missing")
     if os.geteuid() == 0 and (st.st_uid != 0 or st.st_mode & 0o022):
         die(f"{CONF} must be owned by root and not writable by others")
-    c = {"dirs": [], "units": [], "backup_dir": "/var/backups/claude-app", "systemctl": "systemctl", "journalctl": "journalctl", "python": sys.executable}
+    c = {"dirs": [], "units": [], "backup_dir": "/var/backups/claude-app", "systemctl": "systemctl", "journalctl": "journalctl", "python": sys.executable,
+         "shell": "off"}
     for line in open(CONF):
         line = line.split("#", 1)[0].strip()
         if "=" not in line:
@@ -269,12 +272,54 @@ def cmd_restart(c, u):
                       "recent_logs": run([c["journalctl"], "-u", u, "-n", "25", "--no-pager", "-o", "short-iso"])}))
 
 
+SHELL_MAX_OUT = 200_000
+
+
+def cmd_shell(c):
+    """Run one command as root with bash. Only when the root-owned conf says shell = on."""
+    if c.get("shell", "off").strip().lower() != "on":
+        die("The shell is switched off on this server. An admin turns it on by adding the line  shell = on  to "
+            f"{CONF} (in the server console); nothing else can.")
+    try:
+        req = json.loads(sys.stdin.read() or "{}")
+    except ValueError:
+        die("bad request")
+    cmd = str(req.get("command") or "")
+    if not cmd.strip() or len(cmd) > 20_000 or "\x00" in cmd:
+        die("Give one command (up to 20,000 characters).")
+    home = "/root" if os.geteuid() == 0 else (os.environ.get("HOME") or "/tmp")
+    cwd = str(req.get("cwd") or (home if os.access(home, os.X_OK) else "/tmp"))
+    if not os.path.isabs(cwd) or not os.path.isdir(cwd):
+        die(f"Folder not found: {cwd}")
+    timeout = max(1, min(600, int(req.get("timeout_s") or 120)))
+    # Audit first, so a command that hangs or kills the box is still on record. The text is masked like logs.
+    subprocess.run(["logger", "-t", "claude-shell", "-p", "auth.notice", f"cwd={cwd} timeout={timeout}s cmd={mask(cmd, logs=True)[:4000]}"],
+                   capture_output=True)
+    env = {"PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "HOME": home,
+           "LANG": "C.UTF-8", "TERM": "dumb", "GIT_TERMINAL_PROMPT": "0", "DEBIAN_FRONTEND": "noninteractive"}
+    t0 = time.time()
+    try:
+        r = subprocess.run(["/bin/bash", "-lc", cmd], cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout)
+        code, out = r.returncode, r.stdout
+    except subprocess.TimeoutExpired as e:
+        code, out = 124, (e.stdout or b"") + f"\n[stopped after {timeout} s]".encode()
+    except OSError as e:
+        die(f"Couldn't run the command: {e.strerror or e}")
+    text = out.decode("utf-8", "replace")
+    truncated = len(text) > SHELL_MAX_OUT
+    if truncated:
+        text = text[:SHELL_MAX_OUT // 2] + "\n[… output cut …]\n" + text[-SHELL_MAX_OUT // 2:]
+    print(json.dumps({"code": code, "seconds": round(time.time() - t0, 1), "truncated": truncated, "output": mask(text, logs=True)}))
+
+
 def main():
     c = conf()
     a = sys.argv[1:]
     cmds = {"list": (cmd_list, 0, 1), "read": (cmd_read, 1, 1), "edit": (cmd_edit, 1, 1), "write": (cmd_write, 1, 1),
             "backups": (cmd_backups, 0, 1), "restore": (cmd_restore, 2, 2), "services": (cmd_services, 0, 0),
-            "logs": (cmd_logs, 1, 3), "restart": (cmd_restart, 1, 1), "dirs": (lambda c: print("\n".join(c["dirs"])), 0, 0)}
+            "logs": (cmd_logs, 1, 3), "restart": (cmd_restart, 1, 1), "dirs": (lambda c: print("\n".join(c["dirs"])), 0, 0),
+            "shell": (cmd_shell, 0, 0)}
     if not a or a[0] not in cmds:
         die("usage: claude-app-helper " + "|".join(cmds))
     fn, lo, hi = cmds[a[0]]

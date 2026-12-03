@@ -209,6 +209,19 @@ function registerAppTools(s: McpServer, a: AppServer) {
     inputSchema: { path: z.string(), content: z.string(), expected_sha256: z.string().optional() } },
   wrap("write_app_file", async (x: { path: string; content: string; expected_sha256?: string }) => text(saved(await a.write(x.path, x.content, x.expected_sha256)))));
 
+  s.registerTool("run_command", { title: "Run a shell command on the server", annotations: { destructiveHint: true, openWorldHint: true },
+    description: "Run one bash command as root on this server and get its output (exit code, seconds). Works only if the server's " +
+      "admin switched the shell on (shell = on in /etc/claude-app-helper.conf); every command is written to the server's system log. " +
+      "Use it for setup and maintenance the other tools can't do (git, packages, checking disk or processes). Rules: say what you " +
+      "are about to run and why before anything that changes the server; prefer read-only checks first; never print, copy or send " +
+      "keys, .env files, tokens or recordings (output is masked, but don't rely on it); never restart services or reboot without " +
+      "the user's go-ahead (calls drop); no interactive programs (no editors, no prompts): pass flags like -y. Timeout default 120 s, max 600.",
+    inputSchema: { command: z.string().min(1).max(20000), cwd: z.string().optional(), timeout_s: z.number().int().min(1).max(600).default(120) } },
+  wrap("run_command", async (x: { command: string; cwd?: string; timeout_s: number }) => {
+    const r = await a.shell(x.command, x.cwd, x.timeout_s);
+    return text(`exit ${r.code} · ${r.seconds} s${r.truncated ? " · output cut (too long)" : ""}\n\n${r.output || "(no output)"}`);
+  }));
+
   s.registerTool("list_app_backups", { title: "List app file backups", annotations: { readOnlyHint: true },
     description: "Automatic backups of app files (newest first), optionally for one file.", inputSchema: { path: z.string().optional() } },
   wrap("list_app_backups", async ({ path }: { path?: string }) => text(await a.backups(path))));

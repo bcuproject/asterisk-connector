@@ -33,7 +33,7 @@ const A = `${R}/opt/bcu-livekit`;
 try {
   const c = new Client({ name: "test", version: "1" });
   await c.connect(new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${PORT}/mcp/${TOKEN}`)));
-  await t("app tools listed", async () => { const { tools } = await c.listTools(); assert.equal(tools.length, 19); });
+  await t("app tools listed", async () => { const { tools } = await c.listTools(); assert.equal(tools.length, 20); });
   await t("list hides .env, recordings, .git", async () => {
     const r = await call(c, "list_app_files"); assert.match(r.t, /agent\.py/); assert.doesNotMatch(r.t, /\.env|call1\.ogg|\.git/);
   });
@@ -80,6 +80,17 @@ try {
   await t("restart allowed service", async () => {
     const r = await call(c, "restart_service", { service: "bcu-livekit.service" }); assert.ok(!r.err, r.t); assert.match(r.t, /now active/);
     assert.match(readFileSync(`${R}/restarts`, "utf8"), /bcu-livekit\.service/);
+  });
+  await t("shell refused while switched off", async () => {
+    const r = await call(c, "run_command", { command: "id -un" }); assert.ok(r.err); assert.match(r.t, /switched off/);
+  });
+  await t("shell runs once the admin switches it on; secrets masked; timeout", async () => {
+    writeFileSync(`${R}/helper.conf`, readFileSync(`${R}/helper.conf`, "utf8") + "shell = on\n");
+    const r = await call(c, "run_command", { command: "echo hello from $(pwd); echo OPENAI_API_KEY=sk-abcdefghijklmnopqrstuvwx; exit 3", cwd: "/tmp" });
+    assert.ok(!r.err, r.t); assert.match(r.t, /^exit 3/); assert.match(r.t, /hello from \/tmp/); assert.doesNotMatch(r.t, /sk-abcdefghij/);
+    const slow = await call(c, "run_command", { command: "sleep 5; echo never", timeout_s: 1 });
+    assert.match(slow.t, /^exit 124/); assert.match(slow.t, /stopped after 1 s/); assert.doesNotMatch(slow.t, /never/);
+    const bad = await call(c, "run_command", { command: "ls", cwd: "relative/path" }); assert.ok(bad.err);
   });
   await t("audit log has no file contents", async () => { const l = logs.join(""); assert.ok(l.includes('"tool":"edit_app_file"')); assert.ok(!l.includes("GREETING = \\\"Hello")); });
   await c.close();

@@ -71,6 +71,12 @@ python = ${PY:-$(command -v python3)}
 EOF
   chown root:root "$HCONF"; chmod 644 "$HCONF"
 fi
+# Full root shell for Claude (run_command): only when asked for at install time, e.g.  ENABLE_SHELL=1 sh install…
+# ENABLE_SHELL=0 switches it off again; without the variable the current setting is kept.
+if [ -n "${ENABLE_SHELL:-}" ]; then
+  sed -i '/^shell *=/d' "$HCONF"
+  if [ "$ENABLE_SHELL" = 1 ]; then echo "shell = on" >> "$HCONF"; echo "Shell for Claude: ON (every command goes to the system log, tag claude-shell)"; else echo "Shell for Claude: off"; fi
+fi
 echo "Folders:  $(sed -n 's/^dirs = //p' "$HCONF")"
 echo "Services: $(sed -n 's/^units = //p' "$HCONF")"
 

@@ -30,6 +30,13 @@ export class AppServer {
     this.needWrite();
     return JSON.parse(await this.call(["write", path], JSON.stringify({ content, expected_sha256 }))) as { backup: string | null; diff: string };
   }
+  /** Full root shell, only when the server's root-owned /etc/claude-app-helper.conf says shell = on. */
+  async shell(command: string, cwd?: string, timeoutS = 120) {
+    this.needWrite();
+    const t = Math.max(1, Math.min(600, Math.round(timeoutS)));
+    return JSON.parse(await this.call(["shell"], JSON.stringify({ command, cwd, timeout_s: t }), (t + 15) * 1000)) as
+      { code: number; seconds: number; truncated: boolean; output: string };
+  }
   backups(path?: string) { return this.call(["backups", ...(path ? [path] : [])]); }
   async restore(path: string, backup: string) {
     this.needWrite();
