@@ -17,10 +17,10 @@ authenticated API, and that Claude keeps using through MCP. Projects stop runnin
 ## The answer to "can we call it from different projects?" — yes, by design
 
 ```
- SoyTuTaxi (Supabase)  ─┐                                   ┌─ Claude (MCP, existing tools)
- Lovable panel (Start) ─┼─ HTTPS + project API key ─► Asterisk Connector ─► Asterisk (local: AMI/ARI + helper)
- Sweet Spot / AGGS     ─┘        (REST /v1)              on the PBX         └─ voice-agent apps (/opt/…)
-                       ◄──────── signed webhooks (call events, job results) ──┘
+ SoyTuTaxi (Supabase)  ─┐                                         ┌─ Claude (MCP, existing tools)
+ Lovable panel (Start) ─┼─ HTTPS + project API key ─► Connector hub ─┼─► Server A agent ─► Asterisk + voice apps
+ Sweet Spot / AGGS     ─┘        (REST /v1)          (any servers)   ├─► Server B agent ─► Asterisk
+                       ◄──── signed webhooks (call events, job results)   └─► Server C (added by IP + root password)
 ```
 
 Each project gets its **own API key**, its **own extension range**, its **own config files** and its **own webhook**.
@@ -33,6 +33,47 @@ Reusable pieces, like `whatsapp-kit`:
 | `asterisk-connector` (this repo) | The service installed on each PBX (REST + MCP + webhooks) |
 | `@bcuproject/asterisk-client` (`/client`, published from this repo) | Dependency-free TypeScript SDK every project imports: `createAsterisk({ url, apiKey })` |
 | `@bcuproject/whatsapp-kit` | WhatsApp Cloud API (messages, webhooks, calls, number settings), used for the WhatsApp side |
+
+## 0. Any server: add it with its IP, root user and password
+
+The connector also runs as a **hub** that manages as many Asterisk servers as you add, like the Lovable panel does today,
+but without keeping a root shell open to the world.
+
+**Adding a server** (`POST /v1/servers`, or the "Add server" form in the panel, or the MCP tool `add_server`):
+
+| Field | Example |
+| --- | --- |
+| `name` | BCU London |
+| `host` / `sshPort` | `206.189.123.28` / `22` |
+| `username` / `password` (or a private key) | `root` / `••••••••` |
+| `projects` | which projects may use this server |
+
+What happens:
+
+1. **Connect and pin.** The hub connects over SSH, shows the server's host-key fingerprint and pins it (any later change
+   is refused: protects against someone impersonating the server).
+2. **Check.** OS, Asterisk version (or "not installed"), free disk, open ports, existing `/etc/asterisk` files. Nothing
+   is changed yet; the result is shown before going on.
+3. **Bootstrap (one click).** With the root login it installs the server **agent** (the same connector in local mode),
+   the root-owned helper, a locked-down `claude-mcp` user with a **new SSH key made by the hub**, ARI/AMI users, and HTTPS.
+   If Asterisk isn't installed it can install it (fresh-server guard: never over an existing Asterisk).
+4. **Forget the root password (default).** After bootstrap the hub talks to the agent with its own key/token, and the
+   root password is deleted. Option "keep root login for emergencies": stored **encrypted** (AES-256-GCM with a master key
+   that lives only in the hub's environment, never in the database or in this repo), never returned by the API, used only
+   by the actions that really need root (reinstall, repair the agent), each use audit-logged.
+5. **Ready.** The server appears in `GET /v1/servers` with its status; every resource below takes a server id
+   (`/v1/servers/:id/extensions`, `/v1/servers/:id/calls`, …), and the SDK takes `server` in each call.
+
+Other server operations: `GET /v1/servers/:id/health`, `POST /:id/rotate-key`, `POST /:id/reinstall-agent`,
+`DELETE /:id` (removes the agent user and keys from the server, optionally leaves Asterisk untouched).
+
+Rules that keep this safe:
+
+- Only `admin` keys can add servers or use stored root logins; project keys only see the servers they're given.
+- Passwords and keys are write-only: the API and logs never show them back.
+- Root commands are still the fixed helper operations, never free shell text, even with a stored root login.
+- A server added with a password but where bootstrap fails keeps working in "SSH mode" (current behaviour), and the
+  panel shows that it isn't fully set up.
 
 ## 1. Projects, API keys and scopes
 
@@ -140,7 +181,7 @@ Dependency-free, `fetch` + Web Crypto, runs on Deno/Supabase, Node 18+, Bun, Wor
 
 | Phase | What | Result |
 | --- | --- | --- |
-| 1 | Projects + API keys + scopes + audit; REST for today's tools; OpenAPI; SDK skeleton | Any project can read status and configs safely |
+| 1 | Projects + API keys + scopes + audit; REST for today's tools; OpenAPI; SDK skeleton; **add server by IP + root login, host-key pinning, bootstrap of the agent** | Any project can read status and configs safely, on any server you add |
 | 2 | Extensions (with the registry), credentials/dial links, device activation; per-project rendered files + safe deploy | Replaces the Lovable panel's SSH deploy and the extension registry |
 | 3 | ARI/AMI: live calls, originate/hangup/transfer, events → webhooks | Projects react to calls in real time |
 | 4 | Files and apps (packages instead of base64), jobs with streamed logs, fresh install as a job | Replaces the base64/heredoc installers |
